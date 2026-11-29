@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         GP. Jacket for MyFundedPerps
 // @namespace    https://github.com/deciphe/GP.-Jacket
-// @version      0.1.0
+// @version      0.2.0
 // @description  A risk-locked one-click order ticket and a desk of every account, on top of MyFundedPerps. Trades through MFP's own developer API with your key, kept in Tampermonkey on this computer.
 // @author       GP.
 // @match        https://myfundedperpetuals.com/*
@@ -121,7 +121,8 @@
     const dist = size > 0 ? (riskUsd - fee) / size : 0, tdist = size > 0 ? (riskUsd * DB.rr + fee) / size : 0;
     const P = { a, m, px, entry, lev: lm.lev, mode: lm.mode, riskUsd, gain: riskUsd * DB.rr, size, maxSize, fee, dist, tdist, notional: size * entry,
       slL: roundTick(entry - dist, m.tick_size), tpL: roundTick(entry + tdist, m.tick_size), slS: roundTick(entry + dist, m.tick_size), tpS: roundTick(entry - tdist, m.tick_size) };
-    P.why = size < m.min_size ? 'Size under the minimum' : P.notional < m.min_notional ? 'Under ' + kMoney(m.min_notional) + ' minimum' : dist <= 0 ? 'Fees eat the whole risk: lower size' : dist >= entry ? 'Stop below zero: raise size' : m.trading_enabled === false ? 'Market closed' : m.reduce_only ? 'Reduce only' : '';
+    const fl = followsOf(a.id), la = fl && acctById(fl);
+    P.why = fl ? 'Following #' + (la ? tail(la) : 'lead') + ': MFP locks it while copy is on' : size < m.min_size ? 'Size under the minimum' : P.notional < m.min_notional ? 'Under ' + kMoney(m.min_notional) + ' minimum' : dist <= 0 ? 'Fees eat the whole risk: lower size' : dist >= entry ? 'Stop below zero: raise size' : m.trading_enabled === false ? 'Market closed' : m.reduce_only ? 'Reduce only' : '';
     P.ok = !P.why; return P;
   }
   function sizeFromStop(stopPx) { const p = plan(); if (!p.m || !p.px) return; const d = Math.abs(stopPx - p.entry), fb = feeBps(p.m) / 1e4; if (!(d > 0)) return; const size = p.riskUsd / (d + 2 * p.entry * fb); DB.size = Math.max(1, Math.min(100, +(size / p.maxSize * 100).toFixed(2))); save(); renderAll(); }
@@ -143,7 +144,7 @@
     return act(side, async () => {
       const r = await call('POST', '/v1/orders', body); const o = (r.body && r.body.data) || {};
       if (o.status === 'rejected') return say('Rejected: ' + String(o.reject_reason || o.reject_rule_id || '').replace(/_/g, ' '), 'bad');
-      say((lim ? 'Armed ' : '') + (long ? 'Long ' : 'Short ') + p.size + ' ' + base(p.m) + (o.fill_price ? ' @ ' + fmtPx(o.fill_price, p.m) : ''), 'ok'); if (lim) { LIM = null; }
+      say((lim ? 'Armed ' : '') + (long ? 'Long ' : 'Short ') + p.size + ' ' + base(p.m) + (o.fill_price ? ' @ ' + fmtPx(o.fill_price, p.m) : ''), 'ok'); if (lim) { LIM = null; } else copyReport(p.a.id, p.m.market_id);
     });
   }
   const closePos = (pos, pct) => act('cut', async () => { const m = S.markets.find(x => x.market_id === pos.market_id); const body = { type: 'market', client_order_id: 'gp-' + uuid().replace(/-/g, '').slice(0, 20) }; const px = price(); if (px && market() && market().market_id === pos.market_id) body.expected_price = px;
@@ -162,9 +163,34 @@
   async function untilDone(path) { // MFP works through these a few at a time: the same request, same key, until it reports completed
     const key = uuid(); for (let i = 0; i < 60; i++) { let r; try { r = await call('POST', path, {}, false, key); } catch (e) { if (e.status === 409 || e.status === 429 || e.status === 503) { await sleep(1200); continue; } throw e; }
       const op = (r.body && r.body.data) || {}; if (r.status !== 202 && op.status !== 'running') return op; await sleep(Math.max(300, Math.min(5000, (r.retry || 1) * 1000))); } }
-  const flatAll = () => act('flat', async () => { const ids = liveAccts().map(a => a.id); say('Flattening ' + ids.length + ' accounts');
+  const flatAll = () => act('flat', async () => { const ids = liveAccts().map(a => a.id).filter(id => !followsOf(id)); say('Flattening ' + ids.length + ' accounts'); // followers are locked by MFP and leave with their lead
     const res = await Promise.allSettled(ids.map(async id => { await untilDone('/v1/accounts/' + encodeURIComponent(id) + '/cancel-all-orders'); await untilDone('/v1/accounts/' + encodeURIComponent(id) + '/close-all-positions'); }));
     const bad = res.filter(x => x.status === 'rejected'); ids.forEach(id => { S.at['pos:' + id] = 0; }); say(bad.length ? bad.length + ' of ' + ids.length + ' failed: ' + errText(bad[0].reason) : 'Flat on ' + ids.length + ' accounts', bad.length ? 'bad' : 'ok'); });
+
+  // ---------- copy: MFP's own copy groups, set from the desk. The account you trade is the lead; tick the ones that follow ----------
+  const groupOf = lead => S.copy.find(c => c.source_account_id === lead && c.enabled) || S.copy.find(c => c.source_account_id === lead) || null;
+  const enabledWith = id => S.copy.filter(c => c.enabled && (c.source_account_id === id || (c.targets || []).some(t => t.account_id === id)));
+  const followsOf = id => { const g = S.copy.find(c => c.enabled && (c.targets || []).some(t => t.account_id === id)); return g ? g.source_account_id : null; };
+  let COPYBUSY = false, DMSG = { t: '', bad: false, at: 0 };
+  const deskSay = (t, bad) => { DMSG = { t, bad: !!bad, at: Date.now() }; renderDesk(); };
+  const refreshCopy = async () => { S.copy = (await call('GET', '/v1/copy-trading', null, true)).body.data || []; due.copy = Date.now() + 120000; };
+  const saveGroup = (lead, targets, enabled) => { const g = groupOf(lead); return call('POST', '/v1/copy-trading', { groups: [Object.assign(g ? { config_id: g.config_id } : {}, { enabled: !!enabled && targets.length > 0, source_account_id: lead, targets })], deleted_config_ids: [] }); };
+  function copyAct(fn) { if (COPYBUSY) return; COPYBUSY = true; renderDesk(); (async () => { try { await refreshCopy(); const m = await fn(); await refreshCopy(); if (m) deskSay(m); } catch (e) { deskSay(errText(e), true); try { await refreshCopy(); } catch (x) {} } COPYBUSY = false; renderAll(); })(); }
+  const toggleFollower = id => copyAct(async () => { const a = acct(), lead = a && a.id; if (!lead || id === lead) return; const g = groupOf(lead);
+    let t = (g ? g.targets || [] : []).map(x => ({ account_id: x.account_id, multiplier_bps: x.multiplier_bps })); const has = t.some(x => x.account_id === id);
+    if (has) t = t.filter(x => x.account_id !== id); else { // an account sits in one group at a time: ticking it here takes it out of the other
+      for (const o of enabledWith(id).concat(enabledWith(lead))) if (o.source_account_id !== lead) await call('POST', '/v1/copy-trading/' + encodeURIComponent(o.config_id) + '/disable', {});
+      t.push({ account_id: id, multiplier_bps: 10000 }); }
+    await saveGroup(lead, t, has ? g.enabled : true); return has ? '' : 'Copying #' + tail(a) + ' to ' + t.length; });
+  const toggleCopy = () => copyAct(async () => { const a = acct(), lead = a && a.id, g = lead && groupOf(lead); if (!g || !(g.targets || []).length) return 'Tick the accounts that follow #' + (a ? tail(a) : '');
+    if (g.enabled) { await call('POST', '/v1/copy-trading/' + encodeURIComponent(g.config_id) + '/disable', {}); return 'Copy off'; }
+    for (const o of enabledWith(lead)) if (o.source_account_id !== lead) await call('POST', '/v1/copy-trading/' + encodeURIComponent(o.config_id) + '/disable', {});
+    await saveGroup(lead, g.targets.map(x => ({ account_id: x.account_id, multiplier_bps: x.multiplier_bps })), true); return 'Copying #' + tail(a) + ' to ' + g.targets.length; });
+  async function copyReport(lead, marketId) { // after a lead fill: who took it, and the reason from the first one that did not
+    const g = S.copy.find(c => c.enabled && c.source_account_id === lead); if (!g || !(g.targets || []).length) return; await sleep(2500);
+    let got = 0, miss = null; for (const t of g.targets.slice(0, 12)) { try { const ps = data(await call('GET', '/v1/positions?account_id=' + encodeURIComponent(t.account_id), null, true)); S.pos[t.account_id] = ps; if (ps.some(p => p.market_id === marketId)) got++; else if (!miss) miss = t.account_id; } catch (e) { if (!miss) miss = t.account_id; } }
+    let why = ''; if (miss) { try { const o = data(await call('GET', '/v1/orders?account_id=' + encodeURIComponent(miss) + '&limit=1', null, true))[0]; if (o && /rejected|canceled/.test(o.status)) why = String(o.reject_reason || o.reject_rule_id || o.cancel_reason || '').replace(/_/g, ' '); } catch (e) {} }
+    const ma = miss && acctById(miss); say('Copied to ' + got + ' of ' + g.targets.length + (miss && ma ? ' · #' + tail(ma) + (why ? ': ' + why : ' did not take it') : ''), got === g.targets.length ? 'ok' : 'bad'); renderAll(); }
 
   // ---------- keeping up: a few reads on a clock, well inside MFP's limit ----------
   const due = { markets: 0, accounts: 0, risk: 0, pos: 0, others: 0, orders: 0, copy: 0, fee: 0 }; let rr = 0, ticking = false;
@@ -217,7 +243,7 @@
   .k{height:34px;border-radius:9px;background:rgba(238,234,226,.07);font:800 11.5px/1 Inter,system-ui,sans-serif;letter-spacing:.02em;color:var(--ink2)}.k:hover{background:rgba(238,234,226,.14);color:var(--ink)}.k.x{background:rgba(232,152,140,.16);color:var(--rose2)}.k.x:hover{background:var(--rose);color:#0b0b0b}.k.a{background:rgba(159,215,178,.14);color:var(--mint2)}.k.a:hover{background:var(--mint);color:#0b0b0b}
   .key{display:flex;flex-direction:column;gap:12px}.key input{height:38px;border-radius:9px;border:0;outline:0;background:rgba(238,234,226,.07);color:var(--ink);padding:0 12px;font:600 12px Inter,system-ui,sans-serif;width:100%}.key p{font:500 11px/1.45 Inter,system-ui,sans-serif;color:var(--mute)}.key a{color:var(--ink2)}
   .go{height:40px;border-radius:10px;background:var(--cr);color:#0b0b0b;font:800 12.5px/1 Inter,system-ui,sans-serif}
-  .d{width:248px;max-height:72vh;border-radius:14px;display:flex;flex-direction:column;overflow:hidden;box-shadow:0 18px 50px rgba(0,0,0,.55)}
+  .d{width:268px;max-height:72vh;border-radius:14px;display:flex;flex-direction:column;overflow:hidden;box-shadow:0 18px 50px rgba(0,0,0,.55)}
   .dh{display:flex;align-items:center;gap:8px;padding:11px 12px 9px;cursor:grab;user-select:none}.dh b{font:800 12.5px/1 Inter,system-ui,sans-serif;letter-spacing:-.02em}.dh .n{font:600 10px/1 Inter,system-ui,sans-serif;color:var(--mute)}
   .fx{height:24px;padding:0 10px;border-radius:7px;background:rgba(232,152,140,.16);color:var(--rose2);font:800 10.5px/24px Inter,system-ui,sans-serif;letter-spacing:.08em;white-space:nowrap}.fx:hover{background:var(--rose);color:#0b0b0b}
   .rows{overflow:auto;padding-bottom:6px}.gh{padding:8px 12px 3px;font:700 9.5px/1 Inter,system-ui,sans-serif;letter-spacing:.16em;color:var(--faint);text-transform:uppercase;display:flex;justify-content:space-between}
@@ -227,6 +253,7 @@
   .zc{flex:none;font:700 8.5px/1 Inter,system-ui,sans-serif;font-style:normal;letter-spacing:.1em;color:var(--mute)}.zc.ld{color:#0b0b0b;background:var(--cr);padding:3px 5px;border-radius:4px}
   .zb{flex:1;min-width:14px;height:4px;border-radius:9px;background:rgba(238,234,226,.08);overflow:hidden}.zb i{display:block;height:100%;border-radius:9px;background:rgba(159,215,178,.6)}.zb.low i{background:var(--rose)}.zb.nil{background:none}
   .zbal{flex:none;font:700 11.5px/1 Inter,system-ui,sans-serif;font-variant-numeric:tabular-nums;color:#dedcd5}.zt{flex:none;font:600 10.5px/1 Inter,system-ui,sans-serif;font-variant-numeric:tabular-nums}.zt.up{color:var(--mint)}.zt.dn{color:var(--rose)}
+  .fo{flex:none;width:15px;height:15px;border-radius:4px;background:rgba(238,234,226,.1);display:grid;place-items:center}.fo:hover{background:rgba(238,234,226,.2)}.fo.on{background:var(--cr)}.fo.on:after{content:"";width:7px;height:4px;border-left:2px solid #0b0b0b;border-bottom:2px solid #0b0b0b;transform:translateY(-1px) rotate(-45deg)}.fo.nil{background:none;pointer-events:none}
   .df{padding:7px 12px 9px;font:600 10px/1.2 Inter,system-ui,sans-serif;color:var(--mute);border-top:1px solid var(--line)}.df.bad{color:var(--rose2)}
   .pill{height:30px;padding:0 12px;border-radius:9px;background:var(--bg);color:var(--ink);font:800 11.5px/30px Inter,system-ui,sans-serif;box-shadow:0 8px 24px rgba(0,0,0,.5)}`;
   const esc = v => String(v == null ? '' : v).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -285,7 +312,7 @@
   function deskRows() { const cur = acct(), lead = new Set(S.copy.filter(c => c.enabled).map(c => c.source_account_id)), fol = new Set([].concat(...S.copy.filter(c => c.enabled).map(c => (c.targets || []).map(t => t.account_id))));
     return liveAccts().map(a => { const r = S.risk[a.id], ps = S.pos[a.id] || [], rooms = r ? [r.daily_loss_room, r.max_drawdown_room].filter(v => v != null) : [], room = rooms.length ? Math.min(...rooms) : null;
       if (room != null) S.roomMax[a.id] = Math.max(S.roomMax[a.id] || 0, room, r && r.max_drawdown_floor != null ? a.starting_balance - r.max_drawdown_floor : 0);
-      return { a, cur: cur && cur.id === a.id, ps, room, max: S.roomMax[a.id] || 0, u: r && r.unrealized_pnl != null ? +r.unrealized_pnl : null, pl: +a.balance - +a.starting_balance, lead: lead.has(a.id), fol: fol.has(a.id) }; })
+      return { a, cur: cur && cur.id === a.id, tick: !!(cur && (groupOf(cur.id) || { targets: [] }).targets.some(t => t.account_id === a.id)), ps, room, max: S.roomMax[a.id] || 0, u: r && r.unrealized_pnl != null ? +r.unrealized_pnl : null, pl: +a.balance - +a.starting_balance, lead: lead.has(a.id), fol: fol.has(a.id) }; })
       .sort((x, y) => (y.ps.length > 0) - (x.ps.length > 0) || (y.lead - x.lead) || (x.a.stage === y.a.stage ? 0 : x.a.stage === 'funded' ? -1 : 1) || String(x.a.account_number).localeCompare(String(y.a.account_number))); }
   function renderDesk() {
     if (!DS) return; const on = DB.key && DB.desk.open && S.accounts.length > 0;
@@ -295,13 +322,14 @@
     const row = r => { const a = r.a, v = r.ps.length && r.u != null ? r.u : r.pl, za = Math.abs(v), zt = za < 0.005 ? '' : (v > 0 ? '+' : '−') + '$' + (za < 100 ? za.toFixed(2) : Math.round(za).toLocaleString('en-US'));
       const tip = [label(a), a.account_number, a.stage, 'balance ' + money(+a.balance), r.room != null ? 'loss room ' + money(Math.max(0, r.room)) : '', r.ps.map(p => p.side.toUpperCase() + ' ' + p.size + ' ' + p.symbol).join(', ')].filter(Boolean).join(' · ');
       const bar = r.room != null && r.max > 0 ? `<div class="zb${r.room / r.max < 0.25 ? ' low' : ''}"><i style="width:${Math.max(0, Math.min(100, r.room / r.max * 100)).toFixed(1)}%"></i></div>` : '<div class="zb nil"></div>';
-      return `<div class="z${r.cur ? ' cur' : ''}${r.ps.length ? ' in' : ''}" data-id="${esc(a.id)}" title="${esc(tip)}"><b class="zn">${esc(tail(a))}</b>${r.ps.map(p => `<i class="zp${p.side === 'long' ? '' : ' sh'}">${p.side === 'long' ? 'L' : 'S'}</i>`).join('')}${r.lead ? '<i class="zc ld">LEAD</i>' : r.fol ? '<i class="zc">COPY</i>' : ''}${bar}<span class="zbal">${kMoney(+a.balance)}</span><span class="zt ${v > 0 ? 'up' : v < 0 ? 'dn' : ''}">${zt}</span></div>`; };
+      return `<div class="z${r.cur ? ' cur' : ''}${r.ps.length ? ' in' : ''}" data-id="${esc(a.id)}" title="${esc(tip)}"><b class="zn">${esc(tail(a))}</b>${r.ps.map(p => `<i class="zp${p.side === 'long' ? '' : ' sh'}">${p.side === 'long' ? 'L' : 'S'}</i>`).join('')}${r.lead ? '<i class="zc ld">LEAD</i>' : r.fol && !r.tick ? '<i class="zc">COPY</i>' : ''}${bar}<span class="zbal">${kMoney(+a.balance)}</span><span class="zt ${v > 0 ? 'up' : v < 0 ? 'dn' : ''}">${zt}</span>${r.cur ? '<span class="fo nil"></span>' : `<button class="fo${r.tick ? ' on' : ''}" data-fo="${esc(a.id)}" title="${r.tick ? 'Stop copying to it' : 'Copy to it'}"></button>`}</div>`; };
+    const cur = acct(), cg = cur && groupOf(cur.id), con = !!(cg && cg.enabled && (cg.targets || []).length), dm = Date.now() - DMSG.at < 7000 ? DMSG : null;
     const grp = (t, rs) => rs.length ? `<div class="gh"><span>${t}</span><span>${rs.length}</span></div>` + rs.map(row).join('') : '';
-    const html = `<div class="d"><div class="dh"><b>Accounts</b><span class="n">${n ? n + ' in trade' : rows.length}</span><span class="sp"></span><button class="fx" data-a="flat" title="FLATTEN ALL OPEN AND PENDING">${n ? 'FLAT · ' + n : 'FLAT'}</button><button class="chip" data-a="close">✕</button></div><div class="rows">${grp('Funded', rows.filter(r => r.a.stage === 'funded'))}${grp('Evaluation', rows.filter(r => r.a.stage !== 'funded'))}</div>${S.err ? `<div class="df bad">${esc(S.err)}</div>` : ''}</div>`;
+    const html = `<div class="d"><div class="dh"><b>Accounts</b><span class="n">${n ? n + ' in trade' : rows.length}</span><span class="sp"></span><button class="chip${con ? ' on' : ''}" data-a="copy" title="${con ? 'Copy is on: orders on this account go to the ticked ones' : 'Copy is off'}">${COPYBUSY ? '···' : con ? 'COPY · ' + cg.targets.length : 'COPY'}</button><button class="fx" data-a="flat" title="FLATTEN ALL OPEN AND PENDING">${n ? 'FLAT · ' + n : 'FLAT'}</button><button class="chip" data-a="close">✕</button></div><div class="rows">${grp('Funded', rows.filter(r => r.a.stage === 'funded'))}${grp('Evaluation', rows.filter(r => r.a.stage !== 'funded'))}</div>${dm ? `<div class="df${dm.bad ? ' bad' : ''}">${esc(dm.t)}</div>` : S.err ? `<div class="df bad">${esc(S.err)}</div>` : ''}</div>`;
     if (html !== DS.key) { const sc = DS.box.querySelector('.rows'), st = sc ? sc.scrollTop : 0; DS.key = html; DS.box.innerHTML = html; const s2 = DS.box.querySelector('.rows'); if (s2) s2.scrollTop = st; }
   }
   function deskEvents() {
-    DS.box.addEventListener('click', e => { const b = e.target.closest('button'); if (b) { if (b.dataset.a === 'flat') return flatAll(); if (b.dataset.a === 'close') { DB.desk.open = false; save(); return renderAll(); } } const z = e.target.closest('.z'); if (z) setAcct(z.dataset.id); });
+    DS.box.addEventListener('click', e => { const b = e.target.closest('button'); if (b) { if (b.dataset.fo) return toggleFollower(b.dataset.fo); if (b.dataset.a === 'copy') return toggleCopy(); if (b.dataset.a === 'flat') return flatAll(); if (b.dataset.a === 'close') { DB.desk.open = false; save(); return renderAll(); } } const z = e.target.closest('.z'); if (z) setAcct(z.dataset.id); });
     DS.box.addEventListener('mousedown', e => { if (!e.target.closest('.dh') || e.target.closest('button')) return; const x0 = e.clientX - DB.desk.x, y0 = e.clientY - DB.desk.y; const mv = ev => { DB.desk.x = ev.clientX - x0; DB.desk.y = ev.clientY - y0; renderDesk(); }; const up = () => { removeEventListener('mousemove', mv, true); removeEventListener('mouseup', up, true); save(); }; addEventListener('mousemove', mv, true); addEventListener('mouseup', up, true); e.preventDefault(); });
   }
 
