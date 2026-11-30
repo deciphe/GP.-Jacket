@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         GP. Jacket for MyFundedPerps
 // @namespace    https://github.com/deciphe/GP.-Jacket
-// @version      0.2.0
+// @version      0.3.0
 // @description  A risk-locked one-click order ticket and a desk of every account, on top of MyFundedPerps. Trades through MFP's own developer API with your key, kept in Tampermonkey on this computer.
 // @author       GP.
 // @match        https://myfundedperpetuals.com/*
@@ -57,19 +57,15 @@
   const S = { accounts: [], risk: {}, pos: {}, orders: {}, markets: [], copy: [], at: {}, fee: {}, err: '', roomMax: {} };
   const acctById = id => S.accounts.find(a => a.id === id);
   const liveAccts = () => S.accounts.filter(a => a.status === 'active');
-  const SITE_KEY = 'fp:active-challenge-account';
-  const siteAcct = () => { try { return localStorage.getItem(SITE_KEY) || ''; } catch (e) { return ''; } };
-  let siteSeen = null;
-  function acct() { // the account Jacket trades: the one picked on the desk, else the one MFP has open
+  // The account the ticket trades. MFP only copies orders placed on a group's lead, and locks its followers,
+  // so a follower is never the trading account: picking one means trading its lead.
+  function acct() {
     const live = liveAccts(); if (!live.length) return null;
-    return live.find(a => a.id === DB.acct) || live.find(a => a.id === siteAcct()) || live[0];
+    const lead = (S.copy.find(c => c.enabled && (c.targets || []).length && live.some(a => a.id === c.source_account_id)) || {}).source_account_id;
+    let a = live.find(x => x.id === DB.acct) || live.find(x => x.id === lead) || live[0];
+    const f = followsOf(a.id), la = f && live.find(x => x.id === f); return la || a;
   }
-  function setAcct(id) {
-    DB.acct = id; save();
-    // keep MFP's own page on the same account, only when its ids are the ids the API gave us
-    try { const cur = siteAcct(); if (cur && acctById(cur) && acctById(id) && cur !== id) { localStorage.setItem(SITE_KEY, id); siteSeen = id; W.dispatchEvent(new StorageEvent('storage', { key: SITE_KEY, oldValue: cur, newValue: id, storageArea: localStorage, url: location.href })); } } catch (e) {}
-    due.pos = 0; due.risk = 0; due.orders = 0; renderAll();
-  }
+  function setAcct(id) { const f = followsOf(id), la = f && acctById(f), a = acctById(id); DB.acct = la ? la.id : id; save(); if (la && a) deskSay('#' + tail(a) + ' follows #' + tail(la) + ': trading the lead'); due.pos = 0; due.risk = 0; due.orders = 0; renderAll(); }
   const tail = a => { const n = String(a.account_number || a.name || a.id); const m = n.match(/(\d{4})\D*$/); return m ? m[1] : n.slice(-4); };
   const label = a => String(a.display_name || a.name || '').replace(/\s+/g, ' ').trim();
 
@@ -186,6 +182,11 @@
     if (g.enabled) { await call('POST', '/v1/copy-trading/' + encodeURIComponent(g.config_id) + '/disable', {}); return 'Copy off'; }
     for (const o of enabledWith(lead)) if (o.source_account_id !== lead) await call('POST', '/v1/copy-trading/' + encodeURIComponent(o.config_id) + '/disable', {});
     await saveGroup(lead, g.targets.map(x => ({ account_id: x.account_id, multiplier_bps: x.multiplier_bps })), true); return 'Copying #' + tail(a) + ' to ' + g.targets.length; });
+  const makeLead = id => copyAct(async () => { const g = S.copy.find(c => c.enabled && (c.targets || []).some(t => t.account_id === id)), a = acctById(id); if (!g || !a) { DB.acct = id; save(); return; }
+    const old = g.source_account_id, t = g.targets.filter(x => x.account_id !== id).map(x => ({ account_id: x.account_id, multiplier_bps: x.multiplier_bps })).concat(acctById(old) && acctById(old).status === 'active' ? [{ account_id: old, multiplier_bps: 10000 }] : []);
+    await call('POST', '/v1/copy-trading/' + encodeURIComponent(g.config_id) + '/disable', {}); deskSay('Moving the lead to #' + tail(a));
+    let err = null; for (let i = 0; i < 8; i++) { try { await call('POST', '/v1/copy-trading', { groups: [{ config_id: g.config_id, enabled: t.length > 0, source_account_id: id, targets: t }], deleted_config_ids: [] }); err = null; break; } catch (e) { err = e; if (e.status !== 409 && e.status !== 422) break; await sleep(1500); } } // MFP finishes its cleanup first
+    if (err) throw err; DB.acct = id; save(); return '#' + tail(a) + ' leads ' + t.length; });
   async function copyReport(lead, marketId) { // after a lead fill: who took it, and the reason from the first one that did not
     const g = S.copy.find(c => c.enabled && c.source_account_id === lead); if (!g || !(g.targets || []).length) return; await sleep(2500);
     let got = 0, miss = null; for (const t of g.targets.slice(0, 12)) { try { const ps = data(await call('GET', '/v1/positions?account_id=' + encodeURIComponent(t.account_id), null, true)); S.pos[t.account_id] = ps; if (ps.some(p => p.market_id === marketId)) got++; else if (!miss) miss = t.account_id; } catch (e) { if (!miss) miss = t.account_id; } }
@@ -213,7 +214,6 @@
     } catch (e) { if (e.code !== 'budget') { S.err = e.status === 401 ? 'Key rejected' : e.status === 403 ? 'Key cannot do that' : errText(e); if (e.status === 401) { DB.key = ''; save(); } } }
     ticking = false; renderAll();
   }
-  function followSite() { const s = siteAcct(); if (siteSeen === null) { siteSeen = s; return; } if (s !== siteSeen) { siteSeen = s; if (acctById(s) && DB.acct !== s) { DB.acct = s; save(); due.pos = 0; due.risk = 0; due.orders = 0; } } }
 
   // ---------- look ----------
   const CSS = `
@@ -243,7 +243,7 @@
   .k{height:34px;border-radius:9px;background:rgba(238,234,226,.07);font:800 11.5px/1 Inter,system-ui,sans-serif;letter-spacing:.02em;color:var(--ink2)}.k:hover{background:rgba(238,234,226,.14);color:var(--ink)}.k.x{background:rgba(232,152,140,.16);color:var(--rose2)}.k.x:hover{background:var(--rose);color:#0b0b0b}.k.a{background:rgba(159,215,178,.14);color:var(--mint2)}.k.a:hover{background:var(--mint);color:#0b0b0b}
   .key{display:flex;flex-direction:column;gap:12px}.key input{height:38px;border-radius:9px;border:0;outline:0;background:rgba(238,234,226,.07);color:var(--ink);padding:0 12px;font:600 12px Inter,system-ui,sans-serif;width:100%}.key p{font:500 11px/1.45 Inter,system-ui,sans-serif;color:var(--mute)}.key a{color:var(--ink2)}
   .go{height:40px;border-radius:10px;background:var(--cr);color:#0b0b0b;font:800 12.5px/1 Inter,system-ui,sans-serif}
-  .d{width:268px;max-height:72vh;border-radius:14px;display:flex;flex-direction:column;overflow:hidden;box-shadow:0 18px 50px rgba(0,0,0,.55)}
+  .d{width:264px;max-height:72vh;border-radius:14px;display:flex;flex-direction:column;overflow:hidden;box-shadow:0 18px 50px rgba(0,0,0,.55)}
   .dh{display:flex;align-items:center;gap:8px;padding:11px 12px 9px;cursor:grab;user-select:none}.dh b{font:800 12.5px/1 Inter,system-ui,sans-serif;letter-spacing:-.02em}.dh .n{font:600 10px/1 Inter,system-ui,sans-serif;color:var(--mute)}
   .fx{height:24px;padding:0 10px;border-radius:7px;background:rgba(232,152,140,.16);color:var(--rose2);font:800 10.5px/24px Inter,system-ui,sans-serif;letter-spacing:.08em;white-space:nowrap}.fx:hover{background:var(--rose);color:#0b0b0b}
   .rows{overflow:auto;padding-bottom:6px}.gh{padding:8px 12px 3px;font:700 9.5px/1 Inter,system-ui,sans-serif;letter-spacing:.16em;color:var(--faint);text-transform:uppercase;display:flex;justify-content:space-between}
@@ -253,6 +253,8 @@
   .zc{flex:none;font:700 8.5px/1 Inter,system-ui,sans-serif;font-style:normal;letter-spacing:.1em;color:var(--mute)}.zc.ld{color:#0b0b0b;background:var(--cr);padding:3px 5px;border-radius:4px}
   .zb{flex:1;min-width:14px;height:4px;border-radius:9px;background:rgba(238,234,226,.08);overflow:hidden}.zb i{display:block;height:100%;border-radius:9px;background:rgba(159,215,178,.6)}.zb.low i{background:var(--rose)}.zb.nil{background:none}
   .zbal{flex:none;font:700 11.5px/1 Inter,system-ui,sans-serif;font-variant-numeric:tabular-nums;color:#dedcd5}.zt{flex:none;font:600 10.5px/1 Inter,system-ui,sans-serif;font-variant-numeric:tabular-nums}.zt.up{color:var(--mint)}.zt.dn{color:var(--rose)}
+  .d.dock{width:100%;height:100%;max-height:none;border-radius:0;box-shadow:inset -1px 0 0 var(--line)}.d.dock .dh{cursor:default;padding-top:16px}.d.dock .rows{flex:1}
+  .lb{flex:none;display:none;height:16px;padding:0 5px;border-radius:4px;background:rgba(238,234,226,.1);font:700 8.5px/16px Inter,system-ui,sans-serif;letter-spacing:.1em;color:var(--ink2)}.z:hover .lb{display:block}.lb:hover{background:var(--cr);color:#0b0b0b}
   .fo{flex:none;width:15px;height:15px;border-radius:4px;background:rgba(238,234,226,.1);display:grid;place-items:center}.fo:hover{background:rgba(238,234,226,.2)}.fo.on{background:var(--cr)}.fo.on:after{content:"";width:7px;height:4px;border-left:2px solid #0b0b0b;border-bottom:2px solid #0b0b0b;transform:translateY(-1px) rotate(-45deg)}.fo.nil{background:none;pointer-events:none}
   .df{padding:7px 12px 9px;font:600 10px/1.2 Inter,system-ui,sans-serif;color:var(--mute);border-top:1px solid var(--line)}.df.bad{color:var(--rose2)}
   .pill{height:30px;padding:0 12px;border-radius:9px;background:var(--bg);color:var(--ink);font:800 11.5px/30px Inter,system-ui,sans-serif;box-shadow:0 8px 24px rgba(0,0,0,.5)}`;
@@ -273,7 +275,7 @@
     if (!DB.key) { if (SP.key !== 'key') { SP.key = 'key'; R.innerHTML = `<div class="s"><div class="hd"><b>GP<i>.</i> Jacket</b><span class="sp"></span><button class="chip" data-a="hide">MFP</button></div><div class="key"><div class="cap">MyFundedPerps API key</div><input type="password" data-k="key" placeholder="fp_live_…" autocomplete="off" spellcheck="false"><button class="go" data-a="savekey">Save key</button><p>Make one in MFP under Settings, API Keys, with Read And Trade. It stays in Tampermonkey on this computer.</p><p><a href="https://myfundedperpetuals.com/settings?section=api-keys" target="_blank" rel="noopener">Open API Keys ↗</a></p><div class="msg bad" data-k="kmsg">${esc(S.err)}</div></div></div>`; } return; }
     const p = plan(), pos = myPos(), m = p.m || market(), a = p.a || acct(), px = p.px || price();
     const msg = Date.now() - MSG.at < 6000 ? MSG : { t: !p.ok && !pos ? p.why : '', tone: 'bad' };
-    const head = `<div class="hd"><b>GP<i>.</i></b><span class="sp"></span>${a ? `<span class="chip" title="${esc(label(a))}">#${esc(tail(a))}</span>` : ''}<button class="chip${DB.desk.open ? ' on' : ''}" data-a="desk">Desk</button><button class="chip" data-a="hide">MFP</button></div>
+    const head = `<div class="hd"><b>GP<i>.</i></b><span class="sp"></span>${a ? `<span class="chip" title="${esc(label(a))}">#${esc(tail(a))}${(() => { const g = S.copy.find(c => c.enabled && c.source_account_id === a.id); return g && (g.targets || []).length ? ' → ' + g.targets.length : ''; })()}</span>` : ''}<button class="chip${DB.desk.open ? ' on' : ''}" data-a="desk">Desk</button><button class="chip" data-a="hide">MFP</button></div>
       <div class="mk"><b>${m ? esc(base(m)) : '—'}</b><b>${px && m ? fmtPx(px, m) : ''}</b><span>${m ? esc(m.provider) : ''}${p.lev ? ' · ' + p.lev + '× ' + esc(p.mode) : ''}${isTest() ? ' · SANDBOX' : ''}</span></div>`;
     let body;
     if (pos && m) {
@@ -309,28 +311,31 @@
   }
 
   // ---------- the desk: every account on one line ----------
+  const RAIL = 264, docked = () => DB.desk.dock !== false && IS_TRADE() && innerWidth >= 1100;
+  let DOCKED = null;
+  function dockPage(on) { if (on === DOCKED) return; DOCKED = on; let st = document.getElementById('gpm-dock'); if (on) { if (!st) { st = document.createElement('style'); st.id = 'gpm-dock'; document.head.appendChild(st); } st.textContent = 'body{padding-left:' + RAIL + 'px !important;box-sizing:border-box !important}'; } else if (st) st.remove(); setTimeout(() => { try { W.dispatchEvent(new Event('resize')); } catch (e) {} placeShot(); }, 60); }
   function deskRows() { const cur = acct(), lead = new Set(S.copy.filter(c => c.enabled).map(c => c.source_account_id)), fol = new Set([].concat(...S.copy.filter(c => c.enabled).map(c => (c.targets || []).map(t => t.account_id))));
     return liveAccts().map(a => { const r = S.risk[a.id], ps = S.pos[a.id] || [], rooms = r ? [r.daily_loss_room, r.max_drawdown_room].filter(v => v != null) : [], room = rooms.length ? Math.min(...rooms) : null;
       if (room != null) S.roomMax[a.id] = Math.max(S.roomMax[a.id] || 0, room, r && r.max_drawdown_floor != null ? a.starting_balance - r.max_drawdown_floor : 0);
       return { a, cur: cur && cur.id === a.id, tick: !!(cur && (groupOf(cur.id) || { targets: [] }).targets.some(t => t.account_id === a.id)), ps, room, max: S.roomMax[a.id] || 0, u: r && r.unrealized_pnl != null ? +r.unrealized_pnl : null, pl: +a.balance - +a.starting_balance, lead: lead.has(a.id), fol: fol.has(a.id) }; })
-      .sort((x, y) => (y.ps.length > 0) - (x.ps.length > 0) || (y.lead - x.lead) || (x.a.stage === y.a.stage ? 0 : x.a.stage === 'funded' ? -1 : 1) || String(x.a.account_number).localeCompare(String(y.a.account_number))); }
+      .sort((x, y) => (y.cur - x.cur) || (y.tick - x.tick) || (y.ps.length > 0) - (x.ps.length > 0) || (y.lead - x.lead) || (x.a.stage === y.a.stage ? 0 : x.a.stage === 'funded' ? -1 : 1) || String(x.a.account_number).localeCompare(String(y.a.account_number))); }
   function renderDesk() {
     if (!DS) return; const on = DB.key && DB.desk.open && S.accounts.length > 0;
-    DS.host.style.display = on ? 'block' : 'none'; if (!on) return;
-    DS.host.style.left = Math.max(0, Math.min(innerWidth - 120, DB.desk.x)) + 'px'; DS.host.style.top = Math.max(0, Math.min(innerHeight - 60, DB.desk.y)) + 'px';
+    DS.host.style.display = on ? 'block' : 'none'; dockPage(on && docked()); if (!on) return;
+    if (docked()) DS.host.style.cssText = 'position:fixed;z-index:41;left:0;top:0;bottom:0;width:' + RAIL + 'px;display:block'; else DS.host.style.cssText = 'position:fixed;z-index:41;display:block;left:' + Math.max(0, Math.min(innerWidth - 120, DB.desk.x)) + 'px;top:' + Math.max(0, Math.min(innerHeight - 60, DB.desk.y)) + 'px';
     const rows = deskRows(), n = rows.reduce((s, r) => s + r.ps.length, 0);
     const row = r => { const a = r.a, v = r.ps.length && r.u != null ? r.u : r.pl, za = Math.abs(v), zt = za < 0.005 ? '' : (v > 0 ? '+' : '−') + '$' + (za < 100 ? za.toFixed(2) : Math.round(za).toLocaleString('en-US'));
       const tip = [label(a), a.account_number, a.stage, 'balance ' + money(+a.balance), r.room != null ? 'loss room ' + money(Math.max(0, r.room)) : '', r.ps.map(p => p.side.toUpperCase() + ' ' + p.size + ' ' + p.symbol).join(', ')].filter(Boolean).join(' · ');
       const bar = r.room != null && r.max > 0 ? `<div class="zb${r.room / r.max < 0.25 ? ' low' : ''}"><i style="width:${Math.max(0, Math.min(100, r.room / r.max * 100)).toFixed(1)}%"></i></div>` : '<div class="zb nil"></div>';
-      return `<div class="z${r.cur ? ' cur' : ''}${r.ps.length ? ' in' : ''}" data-id="${esc(a.id)}" title="${esc(tip)}"><b class="zn">${esc(tail(a))}</b>${r.ps.map(p => `<i class="zp${p.side === 'long' ? '' : ' sh'}">${p.side === 'long' ? 'L' : 'S'}</i>`).join('')}${r.lead ? '<i class="zc ld">LEAD</i>' : r.fol && !r.tick ? '<i class="zc">COPY</i>' : ''}${bar}<span class="zbal">${kMoney(+a.balance)}</span><span class="zt ${v > 0 ? 'up' : v < 0 ? 'dn' : ''}">${zt}</span>${r.cur ? '<span class="fo nil"></span>' : `<button class="fo${r.tick ? ' on' : ''}" data-fo="${esc(a.id)}" title="${r.tick ? 'Stop copying to it' : 'Copy to it'}"></button>`}</div>`; };
+      return `<div class="z${r.cur ? ' cur' : ''}${r.ps.length ? ' in' : ''}" data-id="${esc(a.id)}" title="${esc(tip)}"><b class="zn">${esc(tail(a))}</b>${r.ps.map(p => `<i class="zp${p.side === 'long' ? '' : ' sh'}">${p.side === 'long' ? 'L' : 'S'}</i>`).join('')}${r.lead ? '<i class="zc ld">LEAD</i>' : r.fol && !r.tick ? '<i class="zc">COPY</i>' : ''}${bar}<span class="zbal">${kMoney(+a.balance)}</span><span class="zt ${v > 0 ? 'up' : v < 0 ? 'dn' : ''}">${zt}</span>${r.fol ? `<button class="lb" data-ld="${esc(a.id)}" title="Make it the lead">LEAD</button>` : ''}${r.cur ? '<span class="fo nil"></span>' : `<button class="fo${r.tick ? ' on' : ''}" data-fo="${esc(a.id)}" title="${r.tick ? 'Stop copying to it' : 'Copy to it'}"></button>`}</div>`; };
     const cur = acct(), cg = cur && groupOf(cur.id), con = !!(cg && cg.enabled && (cg.targets || []).length), dm = Date.now() - DMSG.at < 7000 ? DMSG : null;
     const grp = (t, rs) => rs.length ? `<div class="gh"><span>${t}</span><span>${rs.length}</span></div>` + rs.map(row).join('') : '';
-    const html = `<div class="d"><div class="dh"><b>Accounts</b><span class="n">${n ? n + ' in trade' : rows.length}</span><span class="sp"></span><button class="chip${con ? ' on' : ''}" data-a="copy" title="${con ? 'Copy is on: orders on this account go to the ticked ones' : 'Copy is off'}">${COPYBUSY ? '···' : con ? 'COPY · ' + cg.targets.length : 'COPY'}</button><button class="fx" data-a="flat" title="FLATTEN ALL OPEN AND PENDING">${n ? 'FLAT · ' + n : 'FLAT'}</button><button class="chip" data-a="close">✕</button></div><div class="rows">${grp('Funded', rows.filter(r => r.a.stage === 'funded'))}${grp('Evaluation', rows.filter(r => r.a.stage !== 'funded'))}</div>${dm ? `<div class="df${dm.bad ? ' bad' : ''}">${esc(dm.t)}</div>` : S.err ? `<div class="df bad">${esc(S.err)}</div>` : ''}</div>`;
+    const html = `<div class="d${docked() ? ' dock' : ''}"><div class="dh"><b>Accounts</b><span class="n">${n ? n + ' in trade' : rows.length}</span><span class="sp"></span><button class="chip${con ? ' on' : ''}" data-a="copy" title="${con ? 'Copy is on: orders on this account go to the ticked ones' : 'Copy is off'}">${COPYBUSY ? '···' : con ? 'COPY · ' + cg.targets.length : 'COPY'}</button><button class="fx" data-a="flat" title="FLATTEN ALL OPEN AND PENDING">${n ? 'FLAT · ' + n : 'FLAT'}</button><button class="chip" data-a="dock" title="${docked() ? 'Float the desk' : 'Dock the desk beside the chart'}">${docked() ? '⇱' : '⇤'}</button><button class="chip" data-a="close">✕</button></div><div class="rows">${grp('Funded', rows.filter(r => r.a.stage === 'funded'))}${grp('Evaluation', rows.filter(r => r.a.stage !== 'funded'))}</div>${dm ? `<div class="df${dm.bad ? ' bad' : ''}">${esc(dm.t)}</div>` : S.err ? `<div class="df bad">${esc(S.err)}</div>` : ''}</div>`;
     if (html !== DS.key) { const sc = DS.box.querySelector('.rows'), st = sc ? sc.scrollTop : 0; DS.key = html; DS.box.innerHTML = html; const s2 = DS.box.querySelector('.rows'); if (s2) s2.scrollTop = st; }
   }
   function deskEvents() {
-    DS.box.addEventListener('click', e => { const b = e.target.closest('button'); if (b) { if (b.dataset.fo) return toggleFollower(b.dataset.fo); if (b.dataset.a === 'copy') return toggleCopy(); if (b.dataset.a === 'flat') return flatAll(); if (b.dataset.a === 'close') { DB.desk.open = false; save(); return renderAll(); } } const z = e.target.closest('.z'); if (z) setAcct(z.dataset.id); });
-    DS.box.addEventListener('mousedown', e => { if (!e.target.closest('.dh') || e.target.closest('button')) return; const x0 = e.clientX - DB.desk.x, y0 = e.clientY - DB.desk.y; const mv = ev => { DB.desk.x = ev.clientX - x0; DB.desk.y = ev.clientY - y0; renderDesk(); }; const up = () => { removeEventListener('mousemove', mv, true); removeEventListener('mouseup', up, true); save(); }; addEventListener('mousemove', mv, true); addEventListener('mouseup', up, true); e.preventDefault(); });
+    DS.box.addEventListener('click', e => { const b = e.target.closest('button'); if (b) { if (b.dataset.ld) return makeLead(b.dataset.ld); if (b.dataset.fo) return toggleFollower(b.dataset.fo); if (b.dataset.a === 'dock') { DB.desk.dock = DB.desk.dock === false; save(); return renderAll(); } if (b.dataset.a === 'copy') return toggleCopy(); if (b.dataset.a === 'flat') return flatAll(); if (b.dataset.a === 'close') { DB.desk.open = false; save(); return renderAll(); } } const z = e.target.closest('.z'); if (z) setAcct(z.dataset.id); });
+    DS.box.addEventListener('mousedown', e => { if (docked() || !e.target.closest('.dh') || e.target.closest('button')) return; const x0 = e.clientX - DB.desk.x, y0 = e.clientY - DB.desk.y; const mv = ev => { DB.desk.x = ev.clientX - x0; DB.desk.y = ev.clientY - y0; renderDesk(); }; const up = () => { removeEventListener('mousemove', mv, true); removeEventListener('mouseup', up, true); save(); }; addEventListener('mousemove', mv, true); addEventListener('mouseup', up, true); e.preventDefault(); });
   }
 
   // ---------- the plan on the chart: stop, target and a limit entry you can drag ----------
@@ -360,10 +365,10 @@
     try { if (!document.getElementById('gpz-font')) { const l = document.createElement('link'); l.id = 'gpz-font'; l.rel = 'stylesheet'; l.href = 'https://fonts.googleapis.com/css2?family=Inter:wght@500;600;700;800&display=swap'; document.head.appendChild(l); } } catch (e) {}
     SP = mk('gpm-shot', 'display:none'); DS = mk('gpm-desk', 'position:fixed;z-index:41;display:none'); PEEK = mk('gpm-peek', 'display:none');
     shotEvents(); deskEvents(); PEEK.box.addEventListener('click', () => { DB.hide = false; save(); renderAll(); });
-    setInterval(() => { followSite(); tick(); }, 1000); setInterval(() => { placeShot(); renderShot(); renderDesk(); drawChart(); }, 500);
+    setInterval(tick, 1000); setInterval(() => { placeShot(); renderShot(); renderDesk(); drawChart(); }, 500);
     addEventListener('resize', placeShot); let href = location.href; setInterval(() => { if (location.href !== href) { href = location.href; LIM = null; clearLines(); due.fee = 0; renderAll(); } }, 400);
     renderAll(); tick();
   }
-  W.__gpmHx = { S, DB, plan, market, acct, price }; // read-only handles for checks
+  W.__gpmHx = { S, plan, market, acct, price, ver: '0.3.0' }; // read-only handles for checks
   if (document.body) boot(); else addEventListener('DOMContentLoaded', boot);
 })();
